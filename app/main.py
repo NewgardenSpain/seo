@@ -139,6 +139,9 @@ def snapshot(p):
 def normalize(field,v):
  if v is None:return None
  if field in ('title','seoTitle','seoDescription'): return re.sub(r'\r\n?','\n',v).rstrip()
+ if field=='descriptionHtml':
+  # Shopify reformatea el HTML al guardarlo (p. ej. inserta saltos de línea tras <li>); comparar sin whitespace.
+  return re.sub(r'\s+','',v)
  return v
 def changes_for(src,before,duplicate_handles):
  proposed={k:src.get(k) for k in ['recommendedHandle','title','seoTitle','seoDescription','descriptionHtml','shortDescription','faqRaw']}
