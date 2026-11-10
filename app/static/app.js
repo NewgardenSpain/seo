@@ -7,6 +7,7 @@ let actionPending = false;
 const fieldNames = {
   handle: 'Slug', title: 'H1', seoTitle: 'Meta title', seoDescription: 'Meta description',
   descriptionHtml: 'Descripción y características', shortDescription: 'Descripción corta', faq: 'FAQ',
+  seoHeading: 'Título SEO (custom.seo_title)', seoSubtitle: 'Subtítulo (custom.seo_subtitle)', seoText: 'Texto SEO (custom.seo_text_collections_page)',
 };
 const statusNames = {
   ANALYZING: 'Analizando', ANALYZED: 'Analizado', VALIDATION_FAILED: 'Validación fallida',
@@ -100,7 +101,7 @@ function productRow(product, run) {
         <summary data-focus-key="${id}-identity">Ver identificación completa</summary>
         <dl><dt>Slug actual</dt><dd>${escapeHtml(product.currentHandle)}</dd>
           <dt>URL actual</dt><dd>${escapeHtml(product.urlActual || '(vacío)')}</dd>
-          <dt>ID del producto</dt><dd>${escapeHtml(product.productId || 'No encontrado')}</dd></dl>
+          <dt>${run.kind === 'collection' ? 'ID de la colección' : 'ID del producto'}</dt><dd>${escapeHtml(product.productId || 'No encontrado')}</dd></dl>
       </details>
     </th>
     <td>${statusBadge(product.status)}</td>
@@ -117,7 +118,7 @@ function render(data) {
   const scrollPositions = sameRun ? Array.from(target.querySelectorAll('[data-scroll-key]'), (node) => [node.dataset.scrollKey, node.scrollTop, node.scrollLeft]) : [];
   currentRun = data;
   const summary = data.summary;
-  const metrics = [[summary.total, 'Productos'], [summary.found, 'Encontrados'], [summary.withChanges, 'Con cambios'], [summary.noChanges, 'Sin cambios'], [summary.blocked, 'Bloqueados'], [summary.notFound, 'No encontrados']];
+  const metrics = [[summary.total, data.kind === 'collection' ? 'Colecciones' : 'Productos'], [summary.found, 'Encontrados'], [summary.withChanges, 'Con cambios'], [summary.noChanges, 'Sin cambios'], [summary.blocked, 'Bloqueados'], [summary.notFound, 'No encontrados']];
   const validation = data.validationErrors || [];
   target.innerHTML = `<div class="panel result-panel">
     <div class="run-heading"><h2 id="result-title" tabindex="-1" data-focus-key="result-title">Resultado del análisis</h2>${statusBadge(data.status)}</div>

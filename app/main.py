@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from openpyxl import load_workbook, Workbook
 from psycopg.rows import dict_row
 from app.faq_parser import parse_faq
+from app.richtext import html_to_richtext
 
 HOST=os.getenv('HOST','0.0.0.0'); PORT=int(os.getenv('PORT','3000'))
 DB=os.getenv('DATABASE_URL','postgresql://seo:change-me@localhost:5432/seo')
@@ -27,12 +28,18 @@ FIELDS={
  'descriptionHtml':('Descripción y Características Técnicas','descriptionHtml'),
  'shortDescription':('Descripción Corta','metafield:custom.descripcion_corta'),
  'faq':('FAQ','metafield:newgarden.faq')}
-REQUIRED=['URL Actual','Fecha de consulta','Slug actual',*[x[0] for x in FIELDS.values()]]
+OPTIONAL_COLUMNS={'FAQ'}
+REQUIRED=['URL Actual','Fecha de consulta','Slug actual',*[x[0] for x in FIELDS.values() if x[0] not in OPTIONAL_COLUMNS]]
+def canon(h):
+ # Tolera sufijos entre paréntesis ("Descripción y Características Técnicas (HTML)"), mayúsculas y espacios extra.
+ return re.sub(r'\s+',' ',re.sub(r'\([^)]*\)','',str(h or ''))).strip().casefold()
+CANON={canon(h):h for h in [*REQUIRED,*OPTIONAL_COLUMNS]}
 
 def db(): return psycopg.connect(DB, row_factory=dict_row)
 def init_db():
  with db() as c:
-  c.execute('''CREATE TABLE IF NOT EXISTS runs(id text primary key, store_code text not null, filename text not null, status text not null, created_at timestamptz not null, analyzed_at timestamptz, executed_at timestamptz, created_by text, total_rows int default 0, original_path text not null, rollback_of text, validation_errors jsonb not null default '[]'::jsonb)''')
+  c.execute('''CREATE TABLE IF NOT EXISTS runs(id text primary key, store_code text not null, filename text not null, status text not null, created_at timestamptz not null, analyzed_at timestamptz, executed_at timestamptz, created_by text, total_rows int default 0, original_path text not null, rollback_of text, validation_errors jsonb not null default '[]'::jsonb, kind text not null default 'product')''')
+  c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'product'")
   c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS validation_errors jsonb NOT NULL DEFAULT '[]'::jsonb")
   c.execute('''CREATE TABLE IF NOT EXISTS run_products(id bigserial primary key, run_id text references runs(id) on delete cascade, row_number int, product_id text, current_handle text, recommended_handle text, url_actual text, status text not null, before_json jsonb, proposed_json jsonb, after_json jsonb, changes_json jsonb, errors_json jsonb, included boolean default true)''')
 init_db()
@@ -103,8 +110,30 @@ async def gql(code, token, query, variables=None):
    if errors: raise RuntimeError('GraphQL: '+json.dumps(errors,ensure_ascii=False))
    return body['data']
 
-LOOKUP='''query($identifier: ProductIdentifierInput!){ productByIdentifier(identifier:$identifier){ id handle title descriptionHtml seo{title description} short:metafield(namespace:"custom",key:"descripcion_corta"){type value} faq:metafield(namespace:"newgarden",key:"faq"){type value} } }'''
-UPDATE='''mutation($product:ProductUpdateInput!){ productUpdate(product:$product){ product{id handle title descriptionHtml seo{title description} short:metafield(namespace:"custom",key:"descripcion_corta"){value} faq:metafield(namespace:"newgarden",key:"faq"){value}} userErrors{field message} } }'''
+def mf(alias,ns,key): return f'{alias}:metafield(namespace:"{ns}",key:"{key}"){{type value}}'
+BASE='id handle title descriptionHtml seo{title description}'
+# Metacampos por campo: (alias GraphQL, namespace, key, tipo, clave del snapshot, cabecera Matrixify)
+META={
+ 'shortDescription':('short','custom','descripcion_corta','multi_line_text_field','shortDescription'),
+ 'faq':('faq','newgarden','faq','rich_text_field','faqRawValue'),
+ 'seoHeading':('seoh','custom','seo_title','single_line_text_field','seoHeading'),
+ 'seoSubtitle':('subt','custom','seo_subtitle','single_line_text_field','seoSubtitle'),
+ 'seoText':('text','custom','seo_text_collections_page','rich_text_field','seoTextRawValue')}
+KINDS={
+ 'product':{'path':'products','owner':'PRODUCT','type':'Product','by':'productByIdentifier','ident':'ProductIdentifierInput','mut':'productUpdate','inp':'product','inptype':'ProductUpdateInput','label':'producto','single':'product',
+  'metas':['shortDescription','faq'],
+  'fields':[('handle','recommendedHandle','handle'),('title','title','title'),('seoTitle','seoTitle','seoTitle'),('seoDescription','seoDescription','seoDescription'),('descriptionHtml','descriptionHtml','descriptionHtml'),('shortDescription','shortDescription','shortDescription'),('faq','faqRaw','faqRawValue')]},
+ # Colecciones: H1 -> title nativo, Meta Title -> seo.title y custom.seo_title, Meta Description -> seo.description, Descripción Corta -> custom.seo_subtitle,
+ # Descripción HTML -> custom.seo_text_collections_page (rich text). El descriptionHtml nativo no se toca.
+ 'collection':{'path':'collections','owner':'COLLECTION','type':'Collection','by':'collectionByIdentifier','ident':'CollectionIdentifierInput','mut':'collectionUpdate','inp':'input','inptype':'CollectionInput','label':'colección','single':'collection',
+  'metas':['seoHeading','seoSubtitle','seoText'],
+  'fields':[('handle','recommendedHandle','handle'),('seoTitle','seoTitle','seoTitle'),('seoDescription','seoDescription','seoDescription'),('title','title','title'),('seoHeading','seoTitle','seoHeading'),('seoSubtitle','shortDescription','seoSubtitle'),('seoText','descriptionHtml','seoTextRawValue')]}}
+for _k in KINDS.values():
+ frag=BASE+' '+' '.join(mf(META[f][0],*META[f][1:3]) for f in _k['metas'])
+ _k['lookup']='query($identifier: %s!){ %s(identifier:$identifier){ %s } }'%(_k['ident'],_k['by'],frag)
+ _k['node']='query($id:ID!){node(id:$id){... on %s{%s}}}'%(_k['type'],frag)
+ _k['update']='mutation($%s:%s!){ %s(%s:$%s){ %s{%s} userErrors{field message} } }'%(_k['inp'],_k['inptype'],_k['mut'],_k['inp'],_k['inp'],_k['single'],frag)
+ _k['defs']='query{'+' '.join('%s:metafieldDefinitions(first:1,ownerType:%s,namespace:"%s",key:"%s"){nodes{type{name}}}'%(META[f][0],_k['owner'],META[f][1],META[f][2]) for f in _k['metas'])+'}'
 
 def val(v):
  if v is None:return ''
@@ -116,50 +145,63 @@ def parse_xlsx(data:bytes):
  rows=ws.iter_rows(values_only=True)
  header=next(rows,None)
  if not header: raise HTTPException(400,'La hoja está vacía.')
- headers=[val(x) for x in header]
- duplicates=[h for h in set(headers) if h and headers.count(h)>1]
+ headers=[canon(x) for x in header]
+ duplicates=[CANON.get(h,h) for h in set(headers) if h and headers.count(h)>1]
  if duplicates: raise HTTPException(400,'Encabezados duplicados: '+', '.join(duplicates))
- missing=[h for h in REQUIRED if h not in headers]
+ missing=[h for h in REQUIRED if canon(h) not in headers]
  if missing: raise HTTPException(400,'Faltan columnas requeridas: '+', '.join(missing))
- ix={h:i for i,h in enumerate(headers)}; result=[]; errors=[]; handles={}
+ ix={CANON[h]:i for i,h in enumerate(headers) if h in CANON}; result=[]; errors=[]; handles={}
+ def raw(row,name): 
+  i=ix.get(name); v=row[i] if i is not None and i<len(row) else None
+  return None if v is None else str(v)
  for rn,row in enumerate(rows,2):
   if not any(x is not None and str(x).strip() for x in row): continue
-  d={h:(row[i] if i<len(row) else None) for h,i in ix.items()}
-  slug=val(d['Slug actual'])
+  d=lambda name: val(raw(row,name))
+  slug=d('Slug actual')
   if not slug: errors.append(f'Fila {rn}: Slug actual vacío'); continue
   if slug in handles: errors.append(f'Fila {rn}: Slug actual duplicado ({slug})')
   handles[slug]=rn
-  rec=val(d['Slug recomendado'])
-  result.append({'rowNumber':rn,'urlActual':val(d['URL Actual']),'fechaConsulta':val(d['Fecha de consulta']), 'currentHandle':slug,'recommendedHandle':rec,
-   'title':val(d['H1']),'seoTitle':val(d['Meta Title']),'seoDescription':val(d['Meta Description']), 'descriptionHtml':str(d['Descripción y Características Técnicas']) if d['Descripción y Características Técnicas'] is not None else '', 'shortDescription':str(d['Descripción Corta']) if d['Descripción Corta'] is not None else '', 'faqRaw':str(d['FAQ']) if d['FAQ'] is not None else ''})
- return result,errors
+  result.append({'rowNumber':rn,'urlActual':d('URL Actual'),'fechaConsulta':d('Fecha de consulta'),'currentHandle':slug,'recommendedHandle':d('Slug recomendado'),
+   'title':d('H1'),'seoTitle':d('Meta Title'),'seoDescription':d('Meta Description'),'descriptionHtml':raw(row,'Descripción y Características Técnicas') or '','shortDescription':raw(row,'Descripción Corta') or '','faqRaw':raw(row,'FAQ') or ''})
+ kinds={('collection' if '/collections/' in r['urlActual'] else 'product' if '/products/' in r['urlActual'] else None) for r in result}-{None}
+ if len(kinds)>1: raise HTTPException(400,'El archivo mezcla URLs de productos y de colecciones; sube un archivo para cada tipo.')
+ return result,errors,(kinds.pop() if kinds else 'product')
 
 def snapshot(p):
- return {'productId':p['id'],'handle':p['handle'],'title':p['title'],'descriptionHtml':p.get('descriptionHtml') or '', 'seoTitle':(p.get('seo') or {}).get('title'),'seoDescription':(p.get('seo') or {}).get('description'),'shortDescription':(p.get('short') or {}).get('value'),'faqRawValue':(p.get('faq') or {}).get('value')}
+ mv=lambda a:(p.get(a) or {}).get('value')
+ return {'productId':p['id'],'handle':p['handle'],'title':p['title'],'descriptionHtml':p.get('descriptionHtml') or '', 'seoTitle':(p.get('seo') or {}).get('title'),'seoDescription':(p.get('seo') or {}).get('description'),'shortDescription':mv('short'),'faqRawValue':mv('faq'),'seoHeading':mv('seoh'),'seoSubtitle':mv('subt'),'seoTextRawValue':mv('text')}
 def normalize(field,v):
  if v is None:return None
- if field in ('title','seoTitle','seoDescription'): return re.sub(r'\r\n?','\n',v).rstrip()
+ if field in ('title','seoTitle','seoDescription','seoHeading','seoSubtitle'): return re.sub(r'\r\n?','\n',v).rstrip()
  if field=='descriptionHtml':
   # Shopify reformatea el HTML al guardarlo (p. ej. inserta saltos de línea tras <li>); comparar sin whitespace.
   return re.sub(r'\s+','',v)
+ if field in ('faq','seoText'):
+  # JSON rich text: comparar estructura, no el orden de claves que devuelva Shopify.
+  try: return json.dumps(json.loads(v),sort_keys=True,ensure_ascii=False)
+  except Exception: return v
  return v
-def changes_for(src,before,duplicate_handles):
+def changes_for(src,before,duplicate_handles,kind='product'):
  proposed={k:src.get(k) for k in ['recommendedHandle','title','seoTitle','seoDescription','descriptionHtml','shortDescription','faqRaw']}
  out=[]; errs=[]
- for field,sourcekey,target in [('handle','recommendedHandle','handle'),('title','title','title'),('seoTitle','seoTitle','seoTitle'),('seoDescription','seoDescription','seoDescription'),('descriptionHtml','descriptionHtml','descriptionHtml'),('shortDescription','shortDescription','shortDescription'),('faq','faqRaw','faqRawValue')]:
+ for field,sourcekey,target in KINDS[kind]['fields']:
   new=src.get(sourcekey)
   if new is None or not str(new).strip(): continue
   if field=='handle':
    new=new.strip().lower()
    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*',new): errs.append('Handle recomendado inválido'); continue
    if new in duplicate_handles: errs.append(f'Handle recomendado duplicado: {new}'); continue
+  if field in ('seoHeading','seoSubtitle'): new=re.sub(r'\s+',' ',new).strip()
   if field=='faq':
    if not FAQ_WRITES: errs.append('Escritura FAQ deshabilitada por configuración del servidor.'); continue
    try:
     new=parse_faq(new)
    except ValueError as exc: errs.append(f'FAQ no válida: {exc}'); continue
+  if field=='seoText':
+   try: new=html_to_richtext(new)
+   except ValueError as exc: errs.append(f'Descripción HTML no convertible a rich text: {exc}'); continue
   old=before.get(target)
-  if field=='faq' and old:
+  if field in ('faq','seoText') and old:
    try: old=json.dumps(json.loads(old),ensure_ascii=False,separators=(',',':'))
    except Exception: pass
   if normalize(field,old)!=normalize(field,new): out.append({'field':field,'before':old,'after':new,'target':target})
@@ -180,47 +222,46 @@ def get_run(run_id):
  return run,[row_out(p) for p in products]
 def run_response(r,products):
  summary={'total':len(products),'found':sum(bool(p['productId']) for p in products),'notFound':sum(p['status']=='NOT_FOUND' for p in products),'withChanges':sum(bool(p['changes']) and p['status'] in ('READY','BLOCKED','VERIFIED') for p in products),'noChanges':sum(p['status']=='NO_CHANGES' for p in products),'blocked':sum(p['status']=='BLOCKED' for p in products),'verified':sum(p['status']=='VERIFIED' for p in products),'ready':r['status']=='ANALYZED' and any(p['status']=='READY' and p['included'] for p in products)}
- return {'id':r['id'],'store_code':r['store_code'],'status':r['status'],'rollbackOf':r.get('rollback_of'),'summary':summary,'products':products,'validationErrors':r.get('validation_errors') or []}
+ return {'id':r['id'],'kind':r.get('kind') or 'product','store_code':r['store_code'],'status':r['status'],'rollbackOf':r.get('rollback_of'),'summary':summary,'products':products,'validationErrors':r.get('validation_errors') or []}
 
 @app.post('/api/runs/analyze')
 async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
  if not file.filename.lower().endswith('.xlsx'): raise HTTPException(400,'Solo se aceptan archivos .xlsx')
  raw=await file.read()
  if len(raw)>25*1024*1024: raise HTTPException(413,'El XLSX supera 25 MB')
- source,errors=parse_xlsx(raw)
+ source,errors,kind=parse_xlsx(raw); K=KINDS[kind]
  rid=str(uuid.uuid4()); path=DATA/f'{rid}.xlsx'; path.write_bytes(raw)
- with db() as c: c.execute('insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path) values(%s,%s,%s,%s,%s,%s,%s,%s)',(rid,store_code,Path(file.filename).name,'ANALYZING',datetime.now(timezone.utc),os.getenv('AUTH_USER','internal'),len(source),str(path)))
+ with db() as c: c.execute('insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,kind) values(%s,%s,%s,%s,%s,%s,%s,%s,%s)',(rid,store_code,Path(file.filename).name,'ANALYZING',datetime.now(timezone.utc),os.getenv('AUTH_USER','internal'),len(source),str(path),kind))
  normalized_recs=[p['recommendedHandle'].strip().lower() for p in source if p['recommendedHandle']]
  duplicate={v for v in normalized_recs if normalized_recs.count(v)>1}
  try:
   cfg,token=store_cfg(store_code)
   # Validate metafield definitions up front; a missing/mismatched definition blocks its field only.
-  data=await gql(store_code,token,'query{short:metafieldDefinitions(first:1,ownerType:PRODUCT,namespace:"custom",key:"descripcion_corta"){nodes{type{name}}} faq:metafieldDefinitions(first:1,ownerType:PRODUCT,namespace:"newgarden",key:"faq"){nodes{type{name}}}}')
-  defs={ 'short': bool(data['short']['nodes'] and data['short']['nodes'][0]['type']['name']=='multi_line_text_field'), 'faq': bool(data['faq']['nodes'] and data['faq']['nodes'][0]['type']['name']=='rich_text_field') }
+  data=await gql(store_code,token,K['defs'])
+  defs={f:bool(data[META[f][0]]['nodes'] and data[META[f][0]]['nodes'][0]['type']['name']==META[f][3]) for f in K['metas']}
  except Exception as e:
   with db() as c: c.execute("update runs set status='FAILED' where id=%s",(rid,))
   raise HTTPException(502,'No se pudo validar la conexión Shopify o las definiciones metafield: '+str(e))
  for src in source:
   errs=[]; before=None; product_id=None; changes=[]; state='PENDING'
   try:
-   data=await gql(store_code,token,LOOKUP,{'identifier':{'handle':src['currentHandle']}})
-   prod=data['productByIdentifier']
+   data=await gql(store_code,token,K['lookup'],{'identifier':{'handle':src['currentHandle']}})
+   prod=data[K['by']]
    if not prod:
     # El handle del Excel puede haberse renombrado en Shopify: se sigue el redirect que Shopify creó.
-    red=(await gql(store_code,token,'query($q:String!){urlRedirects(first:1,query:$q){nodes{path target}}}',{'q':'path:"/products/'+src['currentHandle']+'"'}))['urlRedirects']['nodes']
-    m=re.fullmatch(r'/products/([^/?#]+)',red[0]['target']) if red and red[0]['path']=='/products/'+src['currentHandle'] else None
+    red=(await gql(store_code,token,'query($q:String!){urlRedirects(first:1,query:$q){nodes{path target}}}',{'q':'path:"/%s/'%K['path']+src['currentHandle']+'"'}))['urlRedirects']['nodes']
+    m=re.fullmatch(r'/%s/([^/?#]+)'%K['path'],red[0]['target']) if red and red[0]['path']=='/%s/'%K['path']+src['currentHandle'] else None
     if m:
-     prod=(await gql(store_code,token,LOOKUP,{'identifier':{'handle':m.group(1)}}))['productByIdentifier']
+     prod=(await gql(store_code,token,K['lookup'],{'identifier':{'handle':m.group(1)}}))[K['by']]
      if prod and src['recommendedHandle'].strip().lower()==src['currentHandle']: src={**src,'recommendedHandle':prod['handle']}
-   if not prod: state='NOT_FOUND'; errs.append('No existe producto con Slug actual.')
+   if not prod: state='NOT_FOUND'; errs.append(f"No existe {K['label']} con Slug actual.")
    else:
     before=snapshot(prod); product_id=before['productId']
     # Definition checks prevent writes to incompatible custom fields.
-    changes,errs,proposed=changes_for(src,before,duplicate)
-    if any(c['field']=='shortDescription' for c in changes) and not defs['short']:
-     changes=[c for c in changes if c['field']!='shortDescription']; errs.append('Definición custom.descripcion_corta ausente o tipo incorrecto')
-    if any(c['field']=='faq' for c in changes) and not defs['faq']:
-     changes=[c for c in changes if c['field']!='faq']; errs.append('Definición newgarden.faq ausente o tipo incorrecto')
+    changes,errs,proposed=changes_for(src,before,duplicate,kind)
+    for f in K['metas']:
+     if not defs[f] and any(c['field']==f for c in changes):
+      changes=[c for c in changes if c['field']!=f]; errs.append(f"Definición {META[f][1]}.{META[f][2]} ausente o tipo incorrecto ({META[f][3]})")
     critical=any('ocupado' in x or 'duplicado' in x or 'inválido' in x for x in errs)
     if not changes and not errs: state='NO_CHANGES'
     elif critical or (errs and not changes): state='BLOCKED'
@@ -229,8 +270,8 @@ async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
     # Handle occupancy check via exact identifier; never use it to resolve this row's product.
     hc=next((c for c in changes if c['field']=='handle'),None)
     if hc:
-     occupied=(await gql(store_code,token,LOOKUP,{'identifier':{'handle':hc['after']}}))['productByIdentifier']
-     if occupied and occupied['id']!=product_id: changes.remove(hc); errs.append('Handle recomendado ocupado por otro producto Shopify'); state='BLOCKED'
+     occupied=(await gql(store_code,token,K['lookup'],{'identifier':{'handle':hc['after']}}))[K['by']]
+     if occupied and occupied['id']!=product_id: changes.remove(hc); errs.append(f"Handle recomendado ocupado por otra {K['label']} de Shopify" if kind=='collection' else 'Handle recomendado ocupado por otro producto Shopify'); state='BLOCKED'
   except Exception as e: state='ERROR'; errs.append(str(e))
   with db() as c:
    c.execute('insert into run_products(run_id,row_number,product_id,current_handle,recommended_handle,url_actual,status,before_json,proposed_json,changes_json,errors_json) values(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb)',(rid,src['rowNumber'],product_id,src['currentHandle'],src['recommendedHandle'] or None,src['urlActual'],state,json.dumps(before) if before else None,json.dumps(src),json.dumps(changes),json.dumps(errs)))
@@ -261,9 +302,8 @@ def build_input(p,current=None):
   elif f=='handle': inp['handle']=v; inp['redirectNewHandle']=True
   elif f in ('seoTitle','seoDescription'):
    inp.setdefault('seo',{})['title' if f=='seoTitle' else 'description']=v
-  elif f=='shortDescription': inp.setdefault('metafields',[]).append({'namespace':'custom','key':'descripcion_corta','type':'multi_line_text_field','value':v})
-  elif f=='faq': inp.setdefault('metafields',[]).append({'namespace':'newgarden','key':'faq','type':'rich_text_field','value':v})
- # ProductUpdateInput.seo replaces the whole object: a missing subfield is cleared in Shopify.
+  elif f in META: inp.setdefault('metafields',[]).append({'namespace':META[f][1],'key':META[f][2],'type':META[f][3],'value':v})
+ # ProductUpdateInput.seo / CollectionInput.seo replace the whole object: a missing subfield is cleared in Shopify.
  # Always resend the untouched one from the live snapshot.
  if 'seo' in inp and current:
   for key,field in (('title','seoTitle'),('description','seoDescription')):
@@ -282,25 +322,26 @@ async def execute(rid):
 async def execute_worker(rid):
  run,ps=get_run(rid)
  cfg,token=store_cfg(run['store_code'])
+ K=KINDS[run.get('kind') or 'product']
  overall='COMPLETED'
  for p in ps:
   if p['status']!='READY' or not p['included']: continue
   try:
-   now=(await gql(run['store_code'],token,LOOKUP,{'identifier':{'handle':p['currentHandle']}}))['productByIdentifier']
+   now=(await gql(run['store_code'],token,K['lookup'],{'identifier':{'handle':p['currentHandle']}}))[K['by']]
    # If handle was changed after analysis, resolve only by GID to preserve identity.
    if not now or now['id']!=p['productId']:
     # GID direct lookup
-    now=(await gql(run['store_code'],token,'query($id:ID!){node(id:$id){... on Product{id handle title descriptionHtml seo{title description} short:metafield(namespace:"custom",key:"descripcion_corta"){value} faq:metafield(namespace:"newgarden",key:"faq"){value}}}}',{'id':p['productId']}))['node']
+    now=(await gql(run['store_code'],token,K['node'],{'id':p['productId']}))['node']
    actual=snapshot(now) if now else None
    if not actual or any(normalize(ch['field'],actual.get(ch['target']))!=normalize(ch['field'],ch['before']) for ch in p['changes']):
     with db() as c: c.execute("update run_products set status='STALE_DATA',errors_json=%s::jsonb where id=%s",(json.dumps(['Shopify cambió desde el análisis; se omitió la escritura.']),p['id']))
     overall='COMPLETED_WITH_ERRORS'; continue
    with db() as c:c.execute("update run_products set status='UPDATING' where id=%s",(p['id'],))
-   data=await gql(run['store_code'],token,UPDATE,{'product':build_input({'product_id':p['productId'],'changes_json':p['changes']},actual)})
-   result=data['productUpdate']; user_errors=result.get('userErrors') or []
+   data=await gql(run['store_code'],token,K['update'],{K['inp']:build_input({'product_id':p['productId'],'changes_json':p['changes']},actual)})
+   result=data[K['mut']]; user_errors=result.get('userErrors') or []
    if user_errors: raise RuntimeError(json.dumps(user_errors,ensure_ascii=False))
    # verify by GID: this remains valid after a handle change.
-   afternode=(await gql(run['store_code'],token,'query($id:ID!){node(id:$id){... on Product{id handle title descriptionHtml seo{title description} short:metafield(namespace:"custom",key:"descripcion_corta"){value} faq:metafield(namespace:"newgarden",key:"faq"){value}}}}',{'id':p['productId']}))['node']
+   afternode=(await gql(run['store_code'],token,K['node'],{'id':p['productId']}))['node']
    after=snapshot(afternode)
    failed=[ch['field'] for ch in p['changes'] if normalize(ch['field'],after.get(ch['target']))!=normalize(ch['field'],ch['after'])]
    changed={ch['field'] for ch in p['changes']}
@@ -325,7 +366,7 @@ async def rollback(rid):
  if not candidates: raise HTTPException(409,'No hay productos verificados para revertir.')
  new_id=str(uuid.uuid4())
  with db() as c:
-  c.execute("insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,rollback_of) values(%s,%s,%s,'ANALYZED',now(),%s,%s,%s,%s)",(new_id,original['store_code'],f'Rollback de {rid}',os.getenv('AUTH_USER','internal'),len(candidates),original['original_path'],rid))
+  c.execute("insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,rollback_of,kind) values(%s,%s,%s,'ANALYZED',now(),%s,%s,%s,%s,%s)",(new_id,original['store_code'],f'Rollback de {rid}',os.getenv('AUTH_USER','internal'),len(candidates),original['original_path'],rid,original.get('kind') or 'product'))
   for p in candidates:
    reverse=[]
    for ch in p['changes']:
@@ -338,9 +379,9 @@ async def rollback(rid):
 @app.get('/api/runs/{rid}/matrixify')
 def matrixify(rid):
  run,ps=get_run(rid)
- wb=Workbook(); ws=wb.active; ws.title='Products'
+ wb=Workbook(); ws=wb.active; ws.title='Collections' if run.get('kind')=='collection' else 'Products'
  eligible=[p for p in ps if p['status']=='READY' and p['included']]
- names={'handle':'Handle','title':'Title','descriptionHtml':'Body HTML','seoTitle':'SEO Title','seoDescription':'SEO Description','shortDescription':'Metafield: custom.descripcion_corta [multi_line_text_field]','faq':'Metafield: newgarden.faq [rich_text_field]'}
+ names={'handle':'Handle','title':'Title','descriptionHtml':'Body HTML','seoTitle':'SEO Title','seoDescription':'SEO Description',**{f:f'Metafield: {m[1]}.{m[2]} [{m[3]}]' for f,m in META.items()}}
  fields=list(dict.fromkeys(ch['field'] for p in eligible for ch in p['changes']))
  headers=['ID','Handle']+[names[f] for f in fields]; ws.append(headers)
  for p in eligible:
@@ -350,7 +391,7 @@ def matrixify(rid):
   for f in fields:
    if f in byfield: values.append(byfield[f]['after'])
    else:
-    target={'handle':'handle','title':'title','descriptionHtml':'descriptionHtml','seoTitle':'seoTitle','seoDescription':'seoDescription','shortDescription':'shortDescription','faq':'faqRawValue'}[f]
+    target=next(t for fl,_,t in KINDS[run.get('kind') or 'product']['fields'] if fl==f)
     values.append(before.get(target))
   ws.append(values)
  import io
