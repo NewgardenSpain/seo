@@ -31,10 +31,10 @@ Mapeo de columnas en **colecciones** (`collectionUpdate`), según cómo las usa 
 | Meta Title | `seo.title` y metafield `custom.seo_title` (single_line_text) |
 | Meta Description | `seo.description` |
 | H1 | título nativo de la colección (`title`) |
-| Descripción Corta | metafield `custom.seo_subtitle` (single_line_text) |
+| Descripción Corta | metafield `custom.seo_subtitle` (single_line_text) y descripción nativa de la colección (`descriptionHtml`) |
 | Descripción y Características Técnicas (HTML) | metafield `custom.seo_text_collections_page` (rich_text; el HTML `h1-h6, p, ul/ol/li, strong/em, a, br` se convierte a JSON rich text) |
 
-El `descriptionHtml` nativo de la colección no se modifican, y FAQ se ignora en colecciones. Si un metafield no está definido con su tipo en la tienda, ese campo queda bloqueado.
+FAQ se ignora en colecciones. Si un metafield no está definido con su tipo en la tienda, ese campo queda bloqueado.
 
 ## FAQ
 

@@ -124,10 +124,11 @@ KINDS={
   'metas':['shortDescription','faq'],
   'fields':[('handle','recommendedHandle','handle'),('title','title','title'),('seoTitle','seoTitle','seoTitle'),('seoDescription','seoDescription','seoDescription'),('descriptionHtml','descriptionHtml','descriptionHtml'),('shortDescription','shortDescription','shortDescription'),('faq','faqRaw','faqRawValue')]},
  # Colecciones: H1 -> title nativo, Meta Title -> seo.title y custom.seo_title, Meta Description -> seo.description, Descripción Corta -> custom.seo_subtitle,
- # Descripción HTML -> custom.seo_text_collections_page (rich text). El descriptionHtml nativo no se toca.
+ # Descripción Corta además -> descriptionHtml nativo (descripción de la colección).
+ # Descripción HTML -> custom.seo_text_collections_page (rich text).
  'collection':{'path':'collections','owner':'COLLECTION','type':'Collection','by':'collectionByIdentifier','ident':'CollectionIdentifierInput','mut':'collectionUpdate','inp':'input','inptype':'CollectionInput','label':'colección','single':'collection',
   'metas':['seoHeading','seoSubtitle','seoText'],
-  'fields':[('handle','recommendedHandle','handle'),('seoTitle','seoTitle','seoTitle'),('seoDescription','seoDescription','seoDescription'),('title','title','title'),('seoHeading','seoTitle','seoHeading'),('seoSubtitle','shortDescription','seoSubtitle'),('seoText','descriptionHtml','seoTextRawValue')]}}
+  'fields':[('handle','recommendedHandle','handle'),('seoTitle','seoTitle','seoTitle'),('seoDescription','seoDescription','seoDescription'),('title','title','title'),('seoHeading','seoTitle','seoHeading'),('seoSubtitle','shortDescription','seoSubtitle'),('descriptionHtml','shortDescription','descriptionHtml'),('seoText','descriptionHtml','seoTextRawValue')]}}
 for _k in KINDS.values():
  frag=BASE+' '+' '.join(mf(META[f][0],*META[f][1:3]) for f in _k['metas'])
  _k['lookup']='query($identifier: %s!){ %s(identifier:$identifier){ %s } }'%(_k['ident'],_k['by'],frag)
