@@ -124,3 +124,5 @@ summary:hover { color: var(--green); }
   .badge, .panel, .table-scroll, .change, .value-text { border: 1px solid CanvasText; }
   :focus-visible { outline-color: Highlight; }
 }
+.badge.danger { background: #fbeaec; border-color: #d9a3aa; color: #9b2431; }
+[hidden] { display: none !important; }

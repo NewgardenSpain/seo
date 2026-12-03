@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <title>Auditoría · Newgarden SEO Updater</title>
+</head>
+<body>
+  <a class="skip-link" href="#main">Saltar al contenido</a>
+  <header class="page-header">
+    <p class="eyebrow">Newgarden · Herramienta interna</p>
+    <h1>Auditoría de uso</h1>
+    <p>Registro de solo lectura de las acciones realizadas en la herramienta. <a href="/">Volver al analizador</a></p>
+  </header>
+  <main id="main" tabindex="-1">
+    <section class="panel" aria-labelledby="filters-title">
+      <h2 id="filters-title">Filtros</h2>
+      <form id="audit-filters" class="upload-form">
+        <div class="form-field"><label for="f-action">Acción</label>
+          <select id="f-action"><option value="">Todas</option></select></div>
+        <div class="form-field"><label for="f-status">Resultado</label>
+          <select id="f-status"><option value="">Todos</option></select></div>
+        <div class="form-field"><label for="f-actor">Usuario</label>
+          <input id="f-actor" type="text" autocomplete="off"></div>
+        <div class="form-field"><label for="f-run">Run (ID)</label>
+          <input id="f-run" type="text" autocomplete="off"></div>
+        <div class="form-field"><label for="f-since">Desde</label>
+          <input id="f-since" type="datetime-local"></div>
+        <button type="submit">Aplicar</button>
+      </form>
+    </section>
+    <p id="audit-msg" class="feedback" role="status" aria-live="polite"></p>
+    <p id="audit-error" class="feedback danger" role="alert"></p>
+    <section class="history-panel" aria-label="Eventos">
+      <div class="table-scroll">
+        <table>
+          <caption id="audit-caption">Cargando…</caption>
+          <thead><tr>
+            <th scope="col" style="width:165px">Fecha</th>
+            <th scope="col" style="width:110px">Usuario</th>
+            <th scope="col" style="width:120px">IP</th>
+            <th scope="col" style="width:170px">Acción</th>
+            <th scope="col" style="width:120px">Resultado</th>
+            <th scope="col" style="width:110px">Tienda</th>
+            <th scope="col">Run / detalle</th>
+          </tr></thead>
+          <tbody id="audit-rows"></tbody>
+        </table>
+      </div>
+      <div class="actions"><button id="audit-more" class="secondary" type="button" hidden>Cargar más</button></div>
+    </section>
+  </main>
+  <script src="/static/audit.js" defer></script>
+</body>
+</html>

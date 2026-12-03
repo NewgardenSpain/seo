@@ -448,6 +448,11 @@ def matrixify(rid):
  bio=io.BytesIO();wb.save(bio)
  return Response(bio.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="matrixify-{rid}.xlsx"'})
 
+@app.get('/audit',response_class=HTMLResponse)
+def audit_page():
+ audit('page.audit')
+ return (Path(__file__).parent/'templates'/'audit.html').read_text(encoding='utf-8')
+
 @app.get('/api/audit')
 def audit_list(limit:int=100,before_id:int|None=None,action:str|None=None,actor:str|None=None,run_id:str|None=None,status:str|None=None,since:str|None=None):
  """Consulta del registro de auditoría (más reciente primero). Paginación por before_id."""
