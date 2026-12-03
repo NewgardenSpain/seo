@@ -4,7 +4,7 @@ const actionNames = {
   'page.view': 'Abrir la herramienta', 'page.audit': 'Abrir auditoría', 'auth.failed': 'Acceso denegado',
   'run.list': 'Listar histórico', 'run.view': 'Ver run', 'run.analyze': 'Analizar archivo',
   'product.include': 'Incluir/excluir fila', 'run.execute': 'Ejecutar run', 'product.update': 'Actualizar producto',
-  'run.finish': 'Fin de ejecución', 'run.rollback': 'Crear rollback', 'run.export_matrixify': 'Exportar Matrixify',
+  'run.finish': 'Fin de ejecución', 'run.rollback': 'Crear rollback', 'run.export_matrixify': 'Exportar Matrixify', 'audit.export': 'Exportar auditoría (CSV)',
 };
 const statusNames = {
   ok: 'Correcto', denied: 'Denegado', rejected: 'Rechazado', error: 'Error', stale: 'Datos modificados',
@@ -18,8 +18,8 @@ function esc(v) {
   const m = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   return String(v ?? '').replace(/[&<>"']/g, (c) => m[c]);
 }
-function query(beforeId) {
-  const p = new URLSearchParams({ limit: PAGE });
+function query(beforeId, limit = PAGE) {
+  const p = new URLSearchParams(); if (limit) p.set('limit', limit);
   for (const [k, id] of [['action', 'f-action'], ['status', 'f-status'], ['actor', 'f-actor'], ['run_id', 'f-run']]) {
     const v = $('#' + id).value.trim(); if (v) p.set(k, v);
   }
@@ -58,5 +58,6 @@ async function load(append = false) {
   } catch (e) { $('#audit-error').textContent = e.message; }
 }
 $('#audit-filters').addEventListener('submit', (e) => { e.preventDefault(); load(); });
+$('#audit-csv').addEventListener('click', () => { window.location.href = '/api/audit.csv?' + query(null, null); });
 $('#audit-more').addEventListener('click', () => load(true));
 load();

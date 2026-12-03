@@ -453,9 +453,7 @@ def audit_page():
  audit('page.audit')
  return (Path(__file__).parent/'templates'/'audit.html').read_text(encoding='utf-8')
 
-@app.get('/api/audit')
-def audit_list(limit:int=100,before_id:int|None=None,action:str|None=None,actor:str|None=None,run_id:str|None=None,status:str|None=None,since:str|None=None):
- """Consulta del registro de auditoría (más reciente primero). Paginación por before_id."""
+def audit_query(limit,before_id,action,actor,run_id,status,since):
  where=[];args=[]
  for col,v in (('action',action),('actor',actor),('run_id',run_id),('status',status)):
   if v: where.append(f'{col}=%s'); args.append(v)
@@ -463,5 +461,27 @@ def audit_list(limit:int=100,before_id:int|None=None,action:str|None=None,actor:
  if since:
   try: args.append(datetime.fromisoformat(since)); where.append('ts>=%s')
   except ValueError: raise HTTPException(400,'since debe ser una fecha ISO 8601')
- args.append(max(1,min(limit,1000)))
+ args.append(limit)
  with db() as c: return c.execute('select * from audit_log'+(' where '+' and '.join(where) if where else '')+' order by id desc limit %s',args).fetchall()
+
+@app.get('/api/audit')
+def audit_list(limit:int=100,before_id:int|None=None,action:str|None=None,actor:str|None=None,run_id:str|None=None,status:str|None=None,since:str|None=None):
+ """Consulta del registro de auditoría (más reciente primero). Paginación por before_id."""
+ return audit_query(max(1,min(limit,1000)),before_id,action,actor,run_id,status,since)
+
+def csv_safe(v):
+ # Evita inyección de fórmulas al abrir el CSV en Excel/Sheets.
+ v='' if v is None else str(v)
+ return "'"+v if v[:1] in ('=','+','-','@','\t','\r') else v
+
+@app.get('/api/audit.csv')
+def audit_csv(action:str|None=None,actor:str|None=None,run_id:str|None=None,status:str|None=None,since:str|None=None,limit:int=50000):
+ """Exporta el registro (mismos filtros que /api/audit) a CSV UTF-8 con BOM, para abrir directamente en Excel."""
+ import csv, io
+ rows=audit_query(max(1,min(limit,100000)),None,action,actor,run_id,status,since)
+ buf=io.StringIO(); w=csv.writer(buf)
+ w.writerow(['id','fecha_utc','usuario','ip','user_agent','accion','resultado','tienda','run_id','request_id','detalle'])
+ for r in rows:
+  w.writerow([r['id'],r['ts'].astimezone(timezone.utc).isoformat(timespec='seconds'),*[csv_safe(r[k]) for k in ('actor','ip','user_agent','action','status','store_code','run_id','request_id')],csv_safe(json.dumps(r['detail'],ensure_ascii=False))])
+ audit('audit.export',rows=len(rows),action_filter=action,actor_filter=actor,run_filter=run_id,status_filter=status,since=since)
+ return Response(('\ufeff'+buf.getvalue()).encode('utf-8'),media_type='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="auditoria-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.csv"'})
