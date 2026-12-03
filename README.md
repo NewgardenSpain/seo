@@ -43,3 +43,13 @@ El metafield `newgarden.faq` es `rich_text_field`. `app/faq_parser.py` convierte
 ## Persistencia y operación
 
 PostgreSQL conserva ejecuciones, cambios antes/después y resultados. Los XLSX originales se guardan en el volumen `/data`. Las credenciales no se incluyen en la imagen. La versión Shopify se fija mediante `SHOPIFY_API_VERSION` y no se usa `unstable`.
+
+## Auditoría de uso
+
+Cada acción queda en la tabla PostgreSQL `audit_log` (append-only: un trigger rechaza `UPDATE` y `DELETE`). Cada registro guarda fecha, `actor`, IP, user-agent, `request_id`, acción, `run_id`, tienda, resultado (`status`) y un `detail` JSON. No se guardan contenidos de archivos, tokens ni contraseñas.
+
+- **Actor**: hoy es el usuario de `AUTH_USER` o `anonymous` si no hay Basic Auth. Cuando existan cuentas, solo hay que cambiar `request_actor()` en `app/main.py`.
+- **Acciones**: `page.view`, `auth.failed` (con el usuario intentado), `run.list`, `run.view`, `run.analyze`, `product.include`, `run.execute`, `product.update` (por producto: `ok`, `stale`, `verification_failed`, `error`, con los campos tocados), `run.finish`, `run.rollback`, `run.export_matrixify`.
+- **Consulta**: `GET /api/audit?limit=100&action=&actor=&run_id=&status=&since=<ISO8601>&before_id=<id>` (más reciente primero, máx. 1000). Protegido por el mismo Basic Auth que el resto.
+- Si falla la escritura de auditoría, se registra en el log del servidor y la operación continúa.
+- Incluir `audit_log` en los backups (`scripts/backup-postgres.sh` ya vuelca toda la base de datos).

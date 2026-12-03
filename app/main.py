@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import asyncio, json, os, re, time, uuid
+import asyncio, contextvars, json, logging, os, re, time, uuid
 from html import escape
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +42,26 @@ def init_db():
   c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'product'")
   c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS validation_errors jsonb NOT NULL DEFAULT '[]'::jsonb")
   c.execute('''CREATE TABLE IF NOT EXISTS run_products(id bigserial primary key, run_id text references runs(id) on delete cascade, row_number int, product_id text, current_handle text, recommended_handle text, url_actual text, status text not null, before_json jsonb, proposed_json jsonb, after_json jsonb, changes_json jsonb, errors_json jsonb, included boolean default true)''')
+  c.execute('''CREATE TABLE IF NOT EXISTS audit_log(id bigserial primary key, ts timestamptz not null default now(), request_id text, actor text not null, ip text, user_agent text, action text not null, run_id text, store_code text, status text not null default 'ok', detail jsonb not null default '{}'::jsonb)''')
+  c.execute('CREATE INDEX IF NOT EXISTS audit_log_ts_idx ON audit_log(ts desc)')
+  c.execute('CREATE INDEX IF NOT EXISTS audit_log_action_idx ON audit_log(action, ts desc)')
+  c.execute('CREATE INDEX IF NOT EXISTS audit_log_run_idx ON audit_log(run_id)')
+  # Append-only: el registro de auditoría no se puede modificar ni borrar desde la aplicación.
+  c.execute("""CREATE OR REPLACE FUNCTION audit_log_immutable() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'audit_log es de solo anadir'; END $$ LANGUAGE plpgsql""")
+  c.execute('DROP TRIGGER IF EXISTS audit_log_no_change ON audit_log')
+  c.execute('CREATE TRIGGER audit_log_no_change BEFORE UPDATE OR DELETE ON audit_log FOR EACH ROW EXECUTE FUNCTION audit_log_immutable()')
 init_db()
+
+log=logging.getLogger('audit')
+# Contexto de la petición en curso (copiado también a las tareas en segundo plano creadas desde ella).
+AUDIT_CTX:contextvars.ContextVar[dict]=contextvars.ContextVar('audit_ctx',default={})
+def audit(action,run_id=None,store_code=None,status='ok',**detail):
+ """Registra un evento de uso. Nunca debe romper la operación auditada."""
+ ctx=AUDIT_CTX.get()
+ try:
+  with db() as c: c.execute('insert into audit_log(request_id,actor,ip,user_agent,action,run_id,store_code,status,detail) values(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)',(ctx.get('request_id'),ctx.get('actor') or 'system',ctx.get('ip'),ctx.get('user_agent'),action,run_id,store_code,status,json.dumps(detail,ensure_ascii=False,default=str)))
+ except Exception: log.exception('No se pudo escribir en audit_log (%s)',action)
+
 app=FastAPI(title='Newgarden SEO Updater',docs_url=None,redoc_url=None)
 app.mount('/static', StaticFiles(directory=Path(__file__).parent/'static'), name='static')
 
@@ -52,15 +71,31 @@ def recover_interrupted_runs():
   c.execute("update run_products set status='ERROR',errors_json='[\"El servidor se reinició durante la ejecución; comprobar Shopify antes de reintentar.\"]'::jsonb where status in ('UPDATING','REQUESTED') and run_id in (select id from runs where status='EXECUTING')")
   c.execute("update runs set status='COMPLETED_WITH_ERRORS' where status='EXECUTING'")
 
+def request_actor(request):
+ """Identidad del solicitante. Hoy: usuario Basic Auth o 'anonymous'. Cuando existan cuentas, resolverla solo aquí."""
+ auth=request.headers.get('authorization','')
+ if auth.startswith('Basic '):
+  import base64
+  try: return base64.b64decode(auth[6:]).decode().split(':',1)[0] or 'anonymous'
+  except Exception: pass
+ return 'anonymous'
+
 @app.middleware('http')
 async def internal_auth(request: Request, call_next):
  user=os.getenv('AUTH_USER',''); password=os.getenv('AUTH_PASSWORD','')
- if user and password and request.url.path not in ['/health']:
+ path=request.url.path
+ ctx={'request_id':uuid.uuid4().hex[:12],'ip':request.client.host if request.client else None,'user_agent':(request.headers.get('user-agent') or '')[:300],'actor':'anonymous'}
+ if user and password and path not in ['/health']:
   auth=request.headers.get('authorization','')
   import base64
   try: valid=auth.startswith('Basic ') and base64.b64decode(auth[6:]).decode()==f'{user}:{password}'
   except Exception: valid=False
-  if not valid: return Response(status_code=401,headers={'WWW-Authenticate':'Basic realm="Newgarden interno"'})
+  if not valid:
+   AUDIT_CTX.set({**ctx,'actor':request_actor(request)})
+   audit('auth.failed',status='denied',method=request.method,path=path)
+   return Response(status_code=401,headers={'WWW-Authenticate':'Basic realm="Newgarden interno"'})
+ ctx['actor']=request_actor(request) if (user and password) else 'anonymous'
+ AUDIT_CTX.set(ctx)
  return await call_next(request)
 
 @app.get('/health')
@@ -210,6 +245,7 @@ def changes_for(src,before,duplicate_handles,kind='product'):
 
 @app.get('/',response_class=HTMLResponse)
 def home():
+ audit('page.view')
  stores=''.join(f'<option value="{escape(str(k), quote=True)}">{escape(str(v.get("name",k)))}</option>' for k,v in STORES.items())
  return (Path(__file__).parent/'templates'/'index.html').read_text(encoding='utf-8').replace('{{stores}}',stores)
 
@@ -227,9 +263,11 @@ def run_response(r,products):
 
 @app.post('/api/runs/analyze')
 async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
- if not file.filename.lower().endswith('.xlsx'): raise HTTPException(400,'Solo se aceptan archivos .xlsx')
+ if not file.filename.lower().endswith('.xlsx'):
+  audit('run.analyze',store_code=store_code,status='rejected',filename=Path(file.filename).name,reason='extension'); raise HTTPException(400,'Solo se aceptan archivos .xlsx')
  raw=await file.read()
- if len(raw)>25*1024*1024: raise HTTPException(413,'El XLSX supera 25 MB')
+ if len(raw)>25*1024*1024:
+  audit('run.analyze',store_code=store_code,status='rejected',filename=Path(file.filename).name,reason='size',bytes=len(raw)); raise HTTPException(413,'El XLSX supera 25 MB')
  source,errors,kind=parse_xlsx(raw); K=KINDS[kind]
  rid=str(uuid.uuid4()); path=DATA/f'{rid}.xlsx'; path.write_bytes(raw)
  with db() as c: c.execute('insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,kind) values(%s,%s,%s,%s,%s,%s,%s,%s,%s)',(rid,store_code,Path(file.filename).name,'ANALYZING',datetime.now(timezone.utc),os.getenv('AUTH_USER','internal'),len(source),str(path),kind))
@@ -242,6 +280,7 @@ async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
   defs={f:bool(data[META[f][0]]['nodes'] and data[META[f][0]]['nodes'][0]['type']['name']==META[f][3]) for f in K['metas']}
  except Exception as e:
   with db() as c: c.execute("update runs set status='FAILED' where id=%s",(rid,))
+  audit('run.analyze',run_id=rid,store_code=store_code,status='error',filename=Path(file.filename).name,error=str(e)[:500])
   raise HTTPException(502,'No se pudo validar la conexión Shopify o las definiciones metafield: '+str(e))
  for src in source:
   errs=[]; before=None; product_id=None; changes=[]; state='PENDING'
@@ -279,20 +318,24 @@ async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
  with db() as c:
   final='VALIDATION_FAILED' if errors else 'ANALYZED'
   c.execute("update runs set status=%s,analyzed_at=now(),validation_errors=%s::jsonb where id=%s",(final,json.dumps(errors),rid))
- run,ps=get_run(rid); return run_response(run,ps)
+ run,ps=get_run(rid)
+ audit('run.analyze',run_id=rid,store_code=store_code,status='ok' if final=='ANALYZED' else 'validation_failed',filename=Path(file.filename).name,kind=kind,rows=len(source),bytes=len(raw),validation_errors=len(errors),ready=sum(p['status']=='READY' for p in ps))
+ return run_response(run,ps)
 
 @app.get('/api/runs')
 def runs():
+ audit('run.list')
  with db() as c: return [dict(x) for x in c.execute('select id,store_code,status,created_at,total_rows from runs order by created_at desc limit 100').fetchall()]
 @app.get('/api/runs/{rid}')
 def run_detail(rid):
- r,p=get_run(rid); return run_response(r,p)
+ r,p=get_run(rid); audit('run.view',run_id=rid,store_code=r['store_code']); return run_response(r,p)
 @app.patch('/api/products/{pid}')
 async def include(pid:int,request:Request):
  body=await request.json()
  with db() as c:
   changed=c.execute('update run_products set included=%s where id=%s returning id',(bool(body.get('included')),pid)).fetchone()
  if not changed: raise HTTPException(404,'Producto no encontrado')
+ audit('product.include',included=bool(body.get('included')),run_product_id=pid)
  return {'ok':True}
 
 def build_input(p,current=None):
@@ -317,6 +360,7 @@ async def execute(rid):
  if not any(p['status']=='READY' and p['included'] for p in ps): raise HTTPException(409,'No hay productos listos e incluidos para ejecutar.')
  store_cfg(run['store_code'])
  with db() as c:c.execute("update runs set status='EXECUTING' where id=%s",(rid,))
+ audit('run.execute',run_id=rid,store_code=run['store_code'],rollback_of=run.get('rollback_of'),products=sum(p['status']=='READY' and p['included'] for p in ps))
  asyncio.create_task(execute_worker(rid))
  return {'id':rid,'status':'EXECUTING'}
 
@@ -336,7 +380,7 @@ async def execute_worker(rid):
    actual=snapshot(now) if now else None
    if not actual or any(normalize(ch['field'],actual.get(ch['target']))!=normalize(ch['field'],ch['before']) for ch in p['changes']):
     with db() as c: c.execute("update run_products set status='STALE_DATA',errors_json=%s::jsonb where id=%s",(json.dumps(['Shopify cambió desde el análisis; se omitió la escritura.']),p['id']))
-    overall='COMPLETED_WITH_ERRORS'; continue
+    overall='COMPLETED_WITH_ERRORS'; audit('product.update',run_id=rid,store_code=run['store_code'],status='stale',product_id=p['productId'],handle=p['currentHandle']); continue
    with db() as c:c.execute("update run_products set status='UPDATING' where id=%s",(p['id'],))
    data=await gql(run['store_code'],token,K['update'],{K['inp']:build_input({'product_id':p['productId'],'changes_json':p['changes']},actual)})
    result=data[K['mut']]; user_errors=result.get('userErrors') or []
@@ -349,13 +393,15 @@ async def execute_worker(rid):
    failed+=[f'{f} (borrado sin pedirlo)' for f in ('seoTitle','seoDescription') if f not in changed and normalize(f,after.get(f))!=normalize(f,actual.get(f))]
    if failed: status='VERIFICATION_FAILED'; overall='COMPLETED_WITH_ERRORS'; errs=[f'Verificación no coincide: {", ".join(failed)}']
    else: status='VERIFIED'; errs=[]
+   audit('product.update',run_id=rid,store_code=run['store_code'],status='ok' if status=='VERIFIED' else 'verification_failed',product_id=p['productId'],handle=p['currentHandle'],fields=[ch['field'] for ch in p['changes']],errors=errs)
    with db() as c:c.execute('update run_products set status=%s,after_json=%s::jsonb,errors_json=%s::jsonb where id=%s',(status,json.dumps(after),json.dumps(errs),p['id']))
   except Exception as e:
-   overall='COMPLETED_WITH_ERRORS'
+   overall='COMPLETED_WITH_ERRORS'; audit('product.update',run_id=rid,store_code=run['store_code'],status='error',product_id=p['productId'],handle=p['currentHandle'],error=str(e)[:500])
    with db() as c:c.execute("update run_products set status='ERROR',errors_json=%s::jsonb where id=%s",(json.dumps([str(e)]),p['id']))
  with db() as c:
   c.execute('update runs set status=%s,executed_at=now() where id=%s',(overall,rid))
   if run['rollback_of'] and overall=='COMPLETED': c.execute("update runs set status='ROLLED_BACK' where id=%s",(run['rollback_of'],))
+ audit('run.finish',run_id=rid,store_code=run['store_code'],status='ok' if overall=='COMPLETED' else 'with_errors',result=overall)
  return {'id':rid,'status':overall}
 
 @app.post('/api/runs/{rid}/rollback')
@@ -375,13 +421,16 @@ async def rollback(rid):
    c.execute('''insert into run_products(run_id,row_number,product_id,current_handle,recommended_handle,url_actual,status,before_json,proposed_json,changes_json,errors_json)
     values(%s,%s,%s,%s,%s,%s,'READY',%s::jsonb,%s::jsonb,%s::jsonb,'[]'::jsonb)''',
     (new_id,p['rowNumber'],p['productId'],p['after']['handle'],p['before']['handle'],p['urlActual'],json.dumps(p['after']),json.dumps({'rollbackOf':rid}),json.dumps(reverse)))
- original2,ps=get_run(new_id); return run_response(original2,ps)
+ original2,ps=get_run(new_id)
+ audit('run.rollback',run_id=new_id,store_code=original['store_code'],rollback_of=rid,products=len(candidates))
+ return run_response(original2,ps)
 
 @app.get('/api/runs/{rid}/matrixify')
 def matrixify(rid):
  run,ps=get_run(rid)
  wb=Workbook(); ws=wb.active; ws.title='Collections' if run.get('kind')=='collection' else 'Products'
  eligible=[p for p in ps if p['status']=='READY' and p['included']]
+ audit('run.export_matrixify',run_id=rid,store_code=run['store_code'],products=len(eligible))
  names={'handle':'Handle','title':'Title','descriptionHtml':'Body HTML','seoTitle':'SEO Title','seoDescription':'SEO Description',**{f:f'Metafield: {m[1]}.{m[2]} [{m[3]}]' for f,m in META.items()}}
  fields=list(dict.fromkeys(ch['field'] for p in eligible for ch in p['changes']))
  headers=['ID','Handle']+[names[f] for f in fields]; ws.append(headers)
@@ -398,3 +447,16 @@ def matrixify(rid):
  import io
  bio=io.BytesIO();wb.save(bio)
  return Response(bio.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="matrixify-{rid}.xlsx"'})
+
+@app.get('/api/audit')
+def audit_list(limit:int=100,before_id:int|None=None,action:str|None=None,actor:str|None=None,run_id:str|None=None,status:str|None=None,since:str|None=None):
+ """Consulta del registro de auditoría (más reciente primero). Paginación por before_id."""
+ where=[];args=[]
+ for col,v in (('action',action),('actor',actor),('run_id',run_id),('status',status)):
+  if v: where.append(f'{col}=%s'); args.append(v)
+ if before_id: where.append('id<%s'); args.append(before_id)
+ if since:
+  try: args.append(datetime.fromisoformat(since)); where.append('ts>=%s')
+  except ValueError: raise HTTPException(400,'since debe ser una fecha ISO 8601')
+ args.append(max(1,min(limit,1000)))
+ with db() as c: return c.execute('select * from audit_log'+(' where '+' and '.join(where) if where else '')+' order by id desc limit %s',args).fetchall()
