@@ -33,7 +33,9 @@ REQUIRED=['URL Actual','Fecha de consulta','Slug actual',*[x[0] for x in FIELDS.
 def canon(h):
  # Tolera sufijos entre paréntesis ("Descripción y Características Técnicas (HTML)"), mayúsculas y espacios extra.
  return re.sub(r'\s+',' ',re.sub(r'\([^)]*\)','',str(h or ''))).strip().casefold()
-CANON={canon(h):h for h in [*REQUIRED,*OPTIONAL_COLUMNS]}
+# Otros nombres con los que llega una columna en los Excel.
+ALIASES={'Preguntas Frecuentes - FAQs':'FAQ'}
+CANON={**{canon(h):h for h in [*REQUIRED,*OPTIONAL_COLUMNS]},**{canon(a):h for a,h in ALIASES.items()}}
 
 def db(): return psycopg.connect(DB, row_factory=dict_row)
 def init_db():
@@ -41,6 +43,7 @@ def init_db():
   c.execute('''CREATE TABLE IF NOT EXISTS runs(id text primary key, store_code text not null, filename text not null, status text not null, created_at timestamptz not null, analyzed_at timestamptz, executed_at timestamptz, created_by text, total_rows int default 0, original_path text not null, rollback_of text, validation_errors jsonb not null default '[]'::jsonb, kind text not null default 'product')''')
   c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'product'")
   c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS validation_errors jsonb NOT NULL DEFAULT '[]'::jsonb")
+  c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS ignored_columns jsonb NOT NULL DEFAULT '[]'::jsonb")
   c.execute('''CREATE TABLE IF NOT EXISTS run_products(id bigserial primary key, run_id text references runs(id) on delete cascade, row_number int, product_id text, current_handle text, recommended_handle text, url_actual text, status text not null, before_json jsonb, proposed_json jsonb, after_json jsonb, changes_json jsonb, errors_json jsonb, included boolean default true)''')
   c.execute('''CREATE TABLE IF NOT EXISTS audit_log(id bigserial primary key, ts timestamptz not null default now(), request_id text, actor text not null, ip text, user_agent text, action text not null, run_id text, store_code text, status text not null default 'ok', detail jsonb not null default '{}'::jsonb)''')
   c.execute('CREATE INDEX IF NOT EXISTS audit_log_ts_idx ON audit_log(ts desc)')
@@ -182,9 +185,10 @@ def parse_xlsx(data:bytes):
  header=next(rows,None)
  if not header: raise HTTPException(400,'La hoja está vacía.')
  headers=[canon(x) for x in header]
- duplicates=[CANON.get(h,h) for h in set(headers) if h and headers.count(h)>1]
+ names=[CANON.get(h,h) for h in headers]
+ duplicates=sorted({n for n in names if n and names.count(n)>1})
  if duplicates: raise HTTPException(400,'Encabezados duplicados: '+', '.join(duplicates))
- missing=[h for h in REQUIRED if canon(h) not in headers]
+ missing=[h for h in REQUIRED if h not in names]
  if missing: raise HTTPException(400,'Faltan columnas requeridas: '+', '.join(missing))
  ix={CANON[h]:i for i,h in enumerate(headers) if h in CANON}; result=[]; errors=[]; handles={}
  def raw(row,name): 
@@ -201,7 +205,10 @@ def parse_xlsx(data:bytes):
    'title':d('H1'),'seoTitle':d('Meta Title'),'seoDescription':d('Meta Description'),'descriptionHtml':raw(row,'Descripción y Características Técnicas') or '','shortDescription':raw(row,'Descripción Corta') or '','faqRaw':raw(row,'FAQ') or ''})
  kinds={('collection' if '/collections/' in r['urlActual'] else 'product' if '/products/' in r['urlActual'] else None) for r in result}-{None}
  if len(kinds)>1: raise HTTPException(400,'El archivo mezcla URLs de productos y de colecciones; sube un archivo para cada tipo.')
- return result,errors,(kinds.pop() if kinds else 'product')
+ kind=kinds.pop() if kinds else 'product'
+ # Columnas que no se van a escribir: se avisa en el análisis para que no se pierdan en silencio.
+ ignored=[str(original).strip() for original,h in zip(header,headers) if h and (h not in CANON or (kind=='collection' and CANON[h]=='FAQ'))]
+ return result,errors,kind,ignored
 
 def snapshot(p):
  mv=lambda a:(p.get(a) or {}).get('value')
@@ -259,7 +266,7 @@ def get_run(run_id):
  return run,[row_out(p) for p in products]
 def run_response(r,products):
  summary={'total':len(products),'found':sum(bool(p['productId']) for p in products),'notFound':sum(p['status']=='NOT_FOUND' for p in products),'withChanges':sum(bool(p['changes']) and p['status'] in ('READY','BLOCKED','VERIFIED') for p in products),'noChanges':sum(p['status']=='NO_CHANGES' for p in products),'blocked':sum(p['status']=='BLOCKED' for p in products),'verified':sum(p['status']=='VERIFIED' for p in products),'ready':r['status']=='ANALYZED' and any(p['status']=='READY' and p['included'] for p in products)}
- return {'id':r['id'],'kind':r.get('kind') or 'product','store_code':r['store_code'],'status':r['status'],'rollbackOf':r.get('rollback_of'),'summary':summary,'products':products,'validationErrors':r.get('validation_errors') or []}
+ return {'id':r['id'],'kind':r.get('kind') or 'product','store_code':r['store_code'],'status':r['status'],'rollbackOf':r.get('rollback_of'),'summary':summary,'products':products,'validationErrors':r.get('validation_errors') or [],'ignoredColumns':r.get('ignored_columns') or []}
 
 @app.post('/api/runs/analyze')
 async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
@@ -268,7 +275,7 @@ async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
  raw=await file.read()
  if len(raw)>25*1024*1024:
   audit('run.analyze',store_code=store_code,status='rejected',filename=Path(file.filename).name,reason='size',bytes=len(raw)); raise HTTPException(413,'El XLSX supera 25 MB')
- source,errors,kind=parse_xlsx(raw); K=KINDS[kind]
+ source,errors,kind,ignored=parse_xlsx(raw); K=KINDS[kind]
  rid=str(uuid.uuid4()); path=DATA/f'{rid}.xlsx'; path.write_bytes(raw)
  with db() as c: c.execute('insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,kind) values(%s,%s,%s,%s,%s,%s,%s,%s,%s)',(rid,store_code,Path(file.filename).name,'ANALYZING',datetime.now(timezone.utc),os.getenv('AUTH_USER','internal'),len(source),str(path),kind))
  normalized_recs=[p['recommendedHandle'].strip().lower() for p in source if p['recommendedHandle']]
@@ -317,9 +324,9 @@ async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
    c.execute('insert into run_products(run_id,row_number,product_id,current_handle,recommended_handle,url_actual,status,before_json,proposed_json,changes_json,errors_json) values(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb)',(rid,src['rowNumber'],product_id,src['currentHandle'],src['recommendedHandle'] or None,src['urlActual'],state,json.dumps(before) if before else None,json.dumps(src),json.dumps(changes),json.dumps(errs)))
  with db() as c:
   final='VALIDATION_FAILED' if errors else 'ANALYZED'
-  c.execute("update runs set status=%s,analyzed_at=now(),validation_errors=%s::jsonb where id=%s",(final,json.dumps(errors),rid))
+  c.execute("update runs set status=%s,analyzed_at=now(),validation_errors=%s::jsonb,ignored_columns=%s::jsonb where id=%s",(final,json.dumps(errors),json.dumps(ignored),rid))
  run,ps=get_run(rid)
- audit('run.analyze',run_id=rid,store_code=store_code,status='ok' if final=='ANALYZED' else 'validation_failed',filename=Path(file.filename).name,kind=kind,rows=len(source),bytes=len(raw),validation_errors=len(errors),ready=sum(p['status']=='READY' for p in ps))
+ audit('run.analyze',run_id=rid,store_code=store_code,status='ok' if final=='ANALYZED' else 'validation_failed',filename=Path(file.filename).name,kind=kind,rows=len(source),bytes=len(raw),validation_errors=len(errors),ignored_columns=ignored,ready=sum(p['status']=='READY' for p in ps))
  return run_response(run,ps)
 
 @app.get('/api/runs')

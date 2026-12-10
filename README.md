@@ -21,7 +21,7 @@ La tabla muestra resúmenes compactos. Desplegar los cambios de un producto y de
 
 ## Productos y colecciones
 
-El tipo se detecta por la columna `URL Actual` (`/products/` o `/collections/`); un archivo no puede mezclar ambos. Los encabezados se comparan ignorando mayúsculas y sufijos entre paréntesis (p. ej. `Descripción y Características Técnicas (HTML)`); la columna FAQ es opcional.
+El tipo se detecta por la columna `URL Actual` (`/products/` o `/collections/`); un archivo no puede mezclar ambos. Los encabezados se comparan ignorando mayúsculas y sufijos entre paréntesis (p. ej. `Descripción y Características Técnicas (HTML)`); la columna FAQ es opcional y también se admite como `Preguntas Frecuentes - FAQs`. El análisis muestra las columnas del Excel que se ignoran.
 
 Mapeo de columnas en **colecciones** (`collectionUpdate`), según cómo las usa el tema:
 
@@ -38,7 +38,7 @@ FAQ se ignora en colecciones. Si un metafield no está definido con su tipo en l
 
 ## FAQ
 
-El metafield `newgarden.faq` es `rich_text_field`. `app/faq_parser.py` convierte el pseudo HTML de Newgarden (`<h2>`, `<h3>` y texto de párrafo) en JSON rich text, respetando la estructura observada en metafields existentes de la tienda: encabezados como hijos directos de `root` y respuestas como párrafos. También acepta JSON rich text existente para facilitar una reversión. El analizador confirma la definición `rich_text_field` de la tienda antes de comparar y bloqueará FAQ si falta o tiene otro tipo. FAQ está habilitado en `.env.example`; se puede desactivar con `FAQ_WRITES_ENABLED=false` para diagnosticar una tienda.
+El metafield `newgarden.faq` es `rich_text_field`. `app/faq_parser.py` convierte el pseudo HTML de Newgarden (`<h2>`, `<h3>`, texto de párrafo y negritas con `<strong>` o `<b>`) en JSON rich text, respetando la estructura observada en metafields existentes de la tienda: encabezados como hijos directos de `root` y respuestas como párrafos. También acepta JSON rich text existente para facilitar una reversión. El analizador confirma la definición `rich_text_field` de la tienda antes de comparar y bloqueará FAQ si falta o tiene otro tipo. FAQ está habilitado en `.env.example`; se puede desactivar con `FAQ_WRITES_ENABLED=false` para diagnosticar una tienda.
 
 ## Persistencia y operación
 

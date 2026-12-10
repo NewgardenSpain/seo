@@ -120,11 +120,13 @@ function render(data) {
   const summary = data.summary;
   const metrics = [[summary.total, data.kind === 'collection' ? 'Colecciones' : 'Productos'], [summary.found, 'Encontrados'], [summary.withChanges, 'Con cambios'], [summary.noChanges, 'Sin cambios'], [summary.blocked, 'Bloqueados'], [summary.notFound, 'No encontrados']];
   const validation = data.validationErrors || [];
+  const ignored = data.ignoredColumns || [];
   target.innerHTML = `<div class="panel result-panel">
     <div class="run-heading"><h2 id="result-title" tabindex="-1" data-focus-key="result-title">Resultado del análisis</h2>${statusBadge(data.status)}</div>
     <details class="run-meta" data-detail-key="run-meta"><summary data-focus-key="run-meta">Tienda ${escapeHtml(data.store_code)} · Ejecución ${escapeHtml(excerpt(data.id, 8))}</summary><p>ID completo: ${escapeHtml(data.id)}</p></details>
     <dl class="metrics">${metrics.map(([count, label]) => `<div><dt>${label}</dt><dd>${count}</dd></div>`).join('')}</dl>
     ${validation.length ? `<details class="notice danger" data-detail-key="validation"><summary data-focus-key="validation">${validation.length} incidencias de validación · ver detalles</summary><div class="error-body" tabindex="0" role="region" aria-label="Incidencias de validación" data-focus-key="validation-body" data-scroll-key="validation-body"><ul class="error-list">${validation.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul></div></details>` : ''}
+    ${ignored.length ? `<p class="notice">Columnas del Excel que se ignoran (no se escriben en Shopify): ${ignored.map(escapeHtml).join(', ')}.</p>` : ''}
     ${data.rollbackOf ? `<p class="notice">Reversión preparada. Revisa los cambios y pulsa “Aplicar cambios” para confirmarla.</p>` : ''}
     <div class="actions"><a class="button secondary" href="/api/runs/${encodeURIComponent(data.id)}/matrixify" data-focus-key="matrix">Exportar Matrixify</a><button data-action="execute" data-run="${escapeHtml(data.id)}" data-focus-key="execute" disabled>Aplicar cambios</button></div>
     <p id="selection-help" class="help"></p>
