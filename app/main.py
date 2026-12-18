@@ -15,13 +15,17 @@ from openpyxl import load_workbook, Workbook
 from psycopg.rows import dict_row
 from app.faq_parser import parse_faq
 from app.richtext import html_to_richtext
+from app import platform_client
 
 HOST=os.getenv('HOST','0.0.0.0'); PORT=int(os.getenv('PORT','3000'))
 DB=os.getenv('DATABASE_URL','postgresql://seo:change-me@localhost:5432/seo')
 DATA=Path(os.getenv('DATA_DIR','./data')); DATA.mkdir(parents=True,exist_ok=True)
 API_VERSION=os.getenv('SHOPIFY_API_VERSION','2026-07')
 FAQ_WRITES=os.getenv('FAQ_WRITES_ENABLED','true').lower()=='true'
+# Solo configuración no secreta: {"ES":{"name":"España","domain":"tienda.myshopify.com"}}. Los tokens los da Platform.
 STORES=json.loads(os.getenv('STORES_JSON','{}'))
+REQUIRE_IDENTITY=os.getenv('SEO_REQUIRE_IDENTITY','1')=='1'
+EMAIL_RE=re.compile(r'^[^\s@<>]{1,64}@[^\s@<>]{1,190}$')
 FIELDS={
  'handle':('Slug recomendado','handle'), 'title':('H1','title'),
  'seoTitle':('Meta Title','seo.title'), 'seoDescription':('Meta Description','seo.description'),
@@ -75,30 +79,22 @@ def recover_interrupted_runs():
   c.execute("update runs set status='COMPLETED_WITH_ERRORS' where status='EXECUTING'")
 
 def request_actor(request):
- """Identidad del solicitante. Hoy: usuario Basic Auth o 'anonymous'. Cuando existan cuentas, resolverla solo aquí."""
- auth=request.headers.get('authorization','')
- if auth.startswith('Basic '):
-  import base64
-  try: return base64.b64decode(auth[6:]).decode().split(':',1)[0] or 'anonymous'
-  except Exception: pass
- return 'anonymous'
+ """Identidad del solicitante: la fija el perímetro (Traefik + SSO de Entra), que sobrescribe lo que envíe el cliente.
+ Solo es fiable porque la app no publica puertos y solo es alcanzable desde Traefik."""
+ h=request.headers
+ email=h.get('x-auth-request-email','').strip().lower()
+ if EMAIL_RE.match(email): return email
+ user=(h.get('x-auth-request-preferred-username') or h.get('x-auth-request-user') or '').strip().lower()
+ return user[:120] if re.match(r'^[a-z0-9._@+-]{1,120}$',user) else None
 
 @app.middleware('http')
-async def internal_auth(request: Request, call_next):
- user=os.getenv('AUTH_USER',''); password=os.getenv('AUTH_PASSWORD','')
+async def sso_identity(request: Request, call_next):
  path=request.url.path
- ctx={'request_id':uuid.uuid4().hex[:12],'ip':request.client.host if request.client else None,'user_agent':(request.headers.get('user-agent') or '')[:300],'actor':'anonymous'}
- if user and password and path not in ['/health']:
-  auth=request.headers.get('authorization','')
-  import base64
-  try: valid=auth.startswith('Basic ') and base64.b64decode(auth[6:]).decode()==f'{user}:{password}'
-  except Exception: valid=False
-  if not valid:
-   AUDIT_CTX.set({**ctx,'actor':request_actor(request)})
-   audit('auth.failed',status='denied',method=request.method,path=path)
-   return Response(status_code=401,headers={'WWW-Authenticate':'Basic realm="Newgarden interno"'})
- ctx['actor']=request_actor(request) if (user and password) else 'anonymous'
+ ctx={'request_id':uuid.uuid4().hex[:12],'ip':request.client.host if request.client else None,'user_agent':(request.headers.get('user-agent') or '')[:300],'actor':request_actor(request) or 'anonymous'}
  AUDIT_CTX.set(ctx)
+ if REQUIRE_IDENTITY and ctx['actor']=='anonymous' and path!='/health':
+  audit('auth.failed',status='denied',method=request.method,path=path)
+  return JSONResponse({'detail':'Identidad no reconocida'},status_code=401)
  return await call_next(request)
 
 @app.get('/health')
@@ -108,28 +104,14 @@ def health():
   return {'status':'ok','database':'ok'}
  except Exception: return JSONResponse({'status':'degraded','database':'unavailable'},status_code=503)
 
-TOKEN_CACHE={}
-def client_credentials_token(code,s):
- # Apps del Dev Dashboard (B2B, Web Corporativa): el token dura 24 h, se renueva con 5 min de margen.
- cached=TOKEN_CACHE.get(code)
- if cached and cached[1]-300>time.time(): return cached[0]
- cid=os.getenv(s.get('client_id_env','')); secret=os.getenv(s.get('client_secret_env',''))
- if not cid or not secret: raise HTTPException(503,f'Faltan las variables "{s.get("client_id_env")}" / "{s.get("client_secret_env")}" (client credentials) para la tienda {code}. Configúralas en .env y recrea el contenedor app.')
- try:
-  r=httpx.post(f"https://{s['domain']}/admin/oauth/access_token",json={'grant_type':'client_credentials','client_id':cid,'client_secret':secret},timeout=30)
-  token=r.json().get('access_token') if r.status_code==200 else None
-  if not token: raise HTTPException(502,f'Shopify no concedió token a la app de la tienda {code} (HTTP {r.status_code}). Revisa el Client ID/secret y que la app esté instalada.')
-  TOKEN_CACHE[code]=(token,time.time()+int(r.json().get('expires_in',3600)))
-  return token
- except httpx.HTTPError as e: raise HTTPException(502,f'No se pudo contactar con Shopify para renovar el token de {code}.') from e
-
 def store_cfg(code):
+ """Configuración de la tienda y token de Admin API pedido a Platform (bloqueante: llamar con asyncio.to_thread)."""
  s=STORES.get(code)
  if not s or not s.get('domain'): raise HTTPException(400,'Tienda no configurada en el servidor.')
- if s.get('client_id_env'): return s,client_credentials_token(code,s)
- env=s.get('token_env',''); token=os.getenv(env) if env else None
- if not token: raise HTTPException(503,f'Falta la variable de entorno "{env}" indicada en token_env para la tienda {code}. Configúrala en .env y recrea el contenedor app.')
- return s,token
+ try: return s,platform_client.shopify_token(s['domain'])
+ except platform_client.PlatformError as e:
+  log.warning('Platform no concedió token para %s: %s',code,e)
+  raise HTTPException(502,f'Platform no pudo dar credenciales para la tienda {code}. Avisa al administrador.') from None
 
 async def gql(code, token, query, variables=None):
  s=STORES[code]; url=f"https://{s['domain']}/admin/api/{API_VERSION}/graphql.json"
@@ -277,11 +259,11 @@ async def analyze(store_code:str=Form(...),file:UploadFile=File(...)):
   audit('run.analyze',store_code=store_code,status='rejected',filename=Path(file.filename).name,reason='size',bytes=len(raw)); raise HTTPException(413,'El XLSX supera 25 MB')
  source,errors,kind,ignored=parse_xlsx(raw); K=KINDS[kind]
  rid=str(uuid.uuid4()); path=DATA/f'{rid}.xlsx'; path.write_bytes(raw)
- with db() as c: c.execute('insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,kind) values(%s,%s,%s,%s,%s,%s,%s,%s,%s)',(rid,store_code,Path(file.filename).name,'ANALYZING',datetime.now(timezone.utc),os.getenv('AUTH_USER','internal'),len(source),str(path),kind))
+ with db() as c: c.execute('insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,kind) values(%s,%s,%s,%s,%s,%s,%s,%s,%s)',(rid,store_code,Path(file.filename).name,'ANALYZING',datetime.now(timezone.utc),AUDIT_CTX.get().get('actor') or 'system',len(source),str(path),kind))
  normalized_recs=[p['recommendedHandle'].strip().lower() for p in source if p['recommendedHandle']]
  duplicate={v for v in normalized_recs if normalized_recs.count(v)>1}
  try:
-  cfg,token=store_cfg(store_code)
+  cfg,token=await asyncio.to_thread(store_cfg,store_code)
   # Validate metafield definitions up front; a missing/mismatched definition blocks its field only.
   data=await gql(store_code,token,K['defs'])
   defs={f:bool(data[META[f][0]]['nodes'] and data[META[f][0]]['nodes'][0]['type']['name']==META[f][3]) for f in K['metas']}
@@ -365,7 +347,7 @@ async def execute(rid):
  run,ps=get_run(rid)
  if run['status']!='ANALYZED': raise HTTPException(409,'Solo se puede ejecutar un análisis válido.')
  if not any(p['status']=='READY' and p['included'] for p in ps): raise HTTPException(409,'No hay productos listos e incluidos para ejecutar.')
- store_cfg(run['store_code'])
+ await asyncio.to_thread(store_cfg,run['store_code'])
  with db() as c:c.execute("update runs set status='EXECUTING' where id=%s",(rid,))
  audit('run.execute',run_id=rid,store_code=run['store_code'],rollback_of=run.get('rollback_of'),products=sum(p['status']=='READY' and p['included'] for p in ps))
  asyncio.create_task(execute_worker(rid))
@@ -373,7 +355,7 @@ async def execute(rid):
 
 async def execute_worker(rid):
  run,ps=get_run(rid)
- cfg,token=store_cfg(run['store_code'])
+ cfg,token=await asyncio.to_thread(store_cfg,run['store_code'])
  K=KINDS[run.get('kind') or 'product']
  overall='COMPLETED'
  for p in ps:
@@ -420,7 +402,7 @@ async def rollback(rid):
  if not candidates: raise HTTPException(409,'No hay productos verificados para revertir.')
  new_id=str(uuid.uuid4())
  with db() as c:
-  c.execute("insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,rollback_of,kind) values(%s,%s,%s,'ANALYZED',now(),%s,%s,%s,%s,%s)",(new_id,original['store_code'],f'Rollback de {rid}',os.getenv('AUTH_USER','internal'),len(candidates),original['original_path'],rid,original.get('kind') or 'product'))
+  c.execute("insert into runs(id,store_code,filename,status,created_at,created_by,total_rows,original_path,rollback_of,kind) values(%s,%s,%s,'ANALYZED',now(),%s,%s,%s,%s,%s)",(new_id,original['store_code'],f'Rollback de {rid}',AUDIT_CTX.get().get('actor') or 'system',len(candidates),original['original_path'],rid,original.get('kind') or 'product'))
   for p in candidates:
    reverse=[]
    for ch in p['changes']:

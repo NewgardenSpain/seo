@@ -1,17 +1,14 @@
 # Newgarden Shopify SEO Updater
 
-Aplicación interna para revisar y actualizar campos SEO de productos. El navegador solo habla con este backend; las credenciales Shopify viven como variables de entorno del servidor. La aplicación escucha en `0.0.0.0:3030`; publicar el puerto únicamente en la LAN y limitar el firewall a las subredes corporativas. No configurar DNS público, túnel ni proxy público.
+Aplicación interna para revisar y actualizar campos SEO de productos y colecciones. El navegador solo habla con este backend. Corre en el VPS de Newgarden como app **privada** (SSO de Entra ID) en `https://cloud-seo.newgarden.es`, desplegada con `ng-deploy`. No tiene puertos publicados ni credenciales propias: los tokens de Shopify se piden a Platform.
 
-## Puesta en marcha
+- **Despliegue, secretos y migración de datos:** ver [`deploy/README.md`](deploy/README.md).
+- **Credenciales:** `STORES_JSON` solo lista tiendas (`{"ES":{"name":"España","domain":"tienda.myshopify.com"}}`). Para cada operación, `app/platform_client.py` pide a Platform el token de la tienda (`PLATFORM_URL` + `PLATFORM_TOKEN`, token de servicio `ngs_…`) y lo cachea en memoria. Platform hace el intercambio `client_credentials`; el secreto no llega a esta app.
+- **Identidad:** el actor es el correo del SSO (`X-Auth-Request-Email`); sin él la app responde 401 (`SEO_REQUIRE_IDENTITY=1`, salvo `/health`).
 
-1. Copiar `.env.example` a `.env`, establecer `POSTGRES_PASSWORD` (contraseña aleatoria con caracteres URL-safe) y `STORES_JSON`. Compose construye `DATABASE_URL` con el mismo `POSTGRES_PASSWORD`, así el secreto de PostgreSQL y el del backend no se desincronizan. Ejemplo: `STORES_JSON={"ES":{"name":"España","domain":"tienda.myshopify.com","token_env":"SHOPIFY_ES_TOKEN"}}`.
-2. Añadir `SHOPIFY_ES_TOKEN` al `.env`; usar un token Admin API con `read_products` y `write_products`. El secreto no se almacena en la base de datos ni se envía al navegador.
-3. Ajustar `PORT` y `HOST` según la infraestructura interna. Configurar el firewall del host para permitir el puerto solamente desde las redes autorizadas y bloquear conexiones entrantes desde Internet. El servidor necesita HTTPS saliente a Shopify.
-4. Ejecutar `docker compose up -d --build`; acceder desde la LAN como `http://IP_PRIVADA:3000`.
-5. Revisar `/health`. Protege el acceso con `AUTH_USER`/`AUTH_PASSWORD` o controles de red corporativos.
-6. Programar `scripts/backup-postgres.sh` a diario y conservar también el volumen `seo_data` (Excels originales). Guardar los backups fuera del host.
+## Desarrollo local
 
-`docker-compose.yml` no instala reverse proxy y publica directamente el puerto indicado. En redes compartidas es recomendable establecer autenticación interna y reglas de firewall de host/router.
+`cp .env.example .env`, rellenar `STORES_JSON` y `PLATFORM_TOKEN`, y `docker compose up --build` (puerto solo en `127.0.0.1`, identidad no exigida). Postgres y claves de desarrollo no son las de producción.
 
 ## Flujo de uso
 
@@ -48,8 +45,8 @@ PostgreSQL conserva ejecuciones, cambios antes/después y resultados. Los XLSX o
 
 Cada acción queda en la tabla PostgreSQL `audit_log` (append-only: un trigger rechaza `UPDATE` y `DELETE`). Cada registro guarda fecha, `actor`, IP, user-agent, `request_id`, acción, `run_id`, tienda, resultado (`status`) y un `detail` JSON. No se guardan contenidos de archivos, tokens ni contraseñas.
 
-- **Actor**: hoy es el usuario de `AUTH_USER` o `anonymous` si no hay Basic Auth. Cuando existan cuentas, solo hay que cambiar `request_actor()` en `app/main.py`.
-- **Acciones**: `page.view`, `auth.failed` (con el usuario intentado), `run.list`, `run.view`, `run.analyze`, `product.include`, `run.execute`, `product.update` (por producto: `ok`, `stale`, `verification_failed`, `error`, con los campos tocados), `run.finish`, `run.rollback`, `run.export_matrixify`.
-- **Consulta**: `GET /api/audit?limit=100&action=&actor=&run_id=&status=&since=<ISO8601>&before_id=<id>` (más reciente primero, máx. 1000). Protegido por el mismo Basic Auth que el resto.
+- **Actor**: el correo del usuario del SSO de Entra (`request_actor()` en `app/main.py`); `anonymous` solo aparece en los intentos rechazados (`auth.failed`).
+- **Acciones**: `page.view`, `auth.failed` (petición sin identidad), `run.list`, `run.view`, `run.analyze`, `product.include`, `run.execute`, `product.update` (por producto: `ok`, `stale`, `verification_failed`, `error`, con los campos tocados), `run.finish`, `run.rollback`, `run.export_matrixify`.
+- **Consulta**: `GET /api/audit?limit=100&action=&actor=&run_id=&status=&since=<ISO8601>&before_id=<id>` (más reciente primero, máx. 1000). Protegido por el SSO como el resto.
 - Si falla la escritura de auditoría, se registra en el log del servidor y la operación continúa.
 - Incluir `audit_log` en los backups (`scripts/backup-postgres.sh` ya vuelca toda la base de datos).

@@ -1,12 +1,13 @@
+# Solo desarrollo local. La producción se entrega con deploy/compose.yml mediante ng-deploy.
 services:
   app:
     build: .
-    restart: always
     env_file: .env
     environment:
-      DATABASE_URL: postgresql://seo:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/seo
+      DATABASE_URL: postgresql://seo:seo-dev@postgres:5432/seo
+      SEO_REQUIRE_IDENTITY: "0"
     ports:
-      - "${PORT:-3000}:${PORT:-3000}"
+      - "127.0.0.1:${PORT:-3000}:${PORT:-3000}"
     volumes:
       - seo_data:/data
     depends_on:
@@ -14,11 +15,10 @@ services:
         condition: service_healthy
   postgres:
     image: postgres:17-alpine
-    restart: always
     environment:
       POSTGRES_DB: seo
       POSTGRES_USER: seo
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: seo-dev
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
